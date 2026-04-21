@@ -33,6 +33,18 @@ app.prepare().then(() => {
             });
         });
 
+        // --- NEW: Audio Streaming Events ---
+
+        // 1. Relay individual audio packets to all clients
+        socket.on('audio-chunk', (data) => {
+            io.emit('audio-chunk', data);
+        });
+
+        // 2. Relay the signal that the audio stream is finished
+        socket.on('audio-end', (data) => {
+            io.emit('audio-end', data);
+        });
+
         socket.on('disconnect', () => {
             console.log('User disconnected:', socket.id);
         });

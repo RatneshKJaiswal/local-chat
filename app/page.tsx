@@ -10,8 +10,8 @@ interface Message {
   user: string;
   text?: string;
   image?: string;
+  audioUrl?: string; // --- NEW FIELD ---
   timestamp: string;
-  // --- NEW FIELDS ---
   originalSize?: number;
   compressedSize?: number;
   compressionRatio?: string;
@@ -19,7 +19,6 @@ interface Message {
 
 const STORAGE_KEY = 'local_chat_history';
 
-// Helper function to make byte sizes human-readable
 const formatBytes = (bytes: number) => {
   if (bytes === 0) return '0 Bytes';
   const k = 1024;
@@ -35,6 +34,15 @@ export default function Home() {
   const [input, setInput] = useState('');
   const [selectedImage, setSelectedImage] = useState<File | null>(null);
   const [compressionQuality, setCompressionQuality] = useState(60);
+
+  // --- NEW: Audio State & Refs ---
+  const [isRecording, setIsRecording] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const activeRecordingIdRef = useRef<string | null>(null);
+
+  // This ref acts as our internal memory buffer to store incoming chunks
+  // format: { "messageId_1": [chunk1, chunk2], "messageId_2": [chunk1] }
+  const audioChunksBufferRef = useRef<{ [key: string]: ArrayBuffer[] }>({});
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -78,10 +86,44 @@ export default function Home() {
         });
       };
 
+      // --- NEW: Handle Incoming Audio Packets ---
+      const handleAudioChunk = (data: { id: string, chunk: ArrayBuffer }) => {
+        if (!audioChunksBufferRef.current[data.id]) {
+          audioChunksBufferRef.current[data.id] = [];
+        }
+        audioChunksBufferRef.current[data.id].push(data.chunk);
+      };
+
+      // --- NEW: Handle Audio Stream End ---
+      const handleAudioEnd = (data: { id: string, user: string, timestamp: string, mimeType: string }) => {
+        const chunks = audioChunksBufferRef.current[data.id];
+        if (chunks && chunks.length > 0) {
+          // Stitch the packets back into a single Blob
+          const audioBlob = new Blob(chunks, { type: data.mimeType });
+          const audioUrl = URL.createObjectURL(audioBlob);
+
+          setMessages((prev) => [...prev, {
+            id: data.id,
+            user: data.user,
+            audioUrl: audioUrl,
+            timestamp: data.timestamp
+          }]);
+
+          // Clear the memory buffer for this message
+          delete audioChunksBufferRef.current[data.id];
+        }
+      };
+
       socket.on('chat message', handleNewMessage);
+      socket.on('audio-chunk', handleAudioChunk);
+      socket.on('audio-end', handleAudioEnd);
 
       return () => {
-        if (socket) socket.off('chat message', handleNewMessage);
+        if (socket) {
+          socket.off('chat message', handleNewMessage);
+          socket.off('audio-chunk', handleAudioChunk);
+          socket.off('audio-end', handleAudioEnd);
+        }
       };
     }
   }, [isLoggedIn]);
@@ -91,6 +133,55 @@ export default function Home() {
     if (username.trim().length > 2) setIsLoggedIn(true);
   };
 
+  // --- NEW: Audio Recording Functions ---
+  const startRecording = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mediaRecorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = mediaRecorder;
+
+      const messageId = Date.now().toString() + Math.random().toString(36).substring(2, 9);
+      activeRecordingIdRef.current = messageId;
+
+      mediaRecorder.ondataavailable = async (event) => {
+        if (event.data.size > 0 && socket) {
+          // Convert the Blob chunk to an ArrayBuffer to send over websockets
+          const buffer = await event.data.arrayBuffer();
+          socket.emit('audio-chunk', { id: messageId, chunk: buffer });
+        }
+      };
+
+      mediaRecorder.onstop = () => {
+        if (socket) {
+          socket.emit('audio-end', {
+            id: messageId,
+            user: username,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            mimeType: mediaRecorder.mimeType
+          });
+        }
+        // Stop all microphone tracks to release hardware
+        stream.getTracks().forEach(track => track.stop());
+      };
+
+      // Start recording, slicing audio into 500ms packets
+      mediaRecorder.start(500);
+      setIsRecording(true);
+
+    } catch (err) {
+      console.error("Error accessing microphone:", err);
+      alert("Microphone access is required to send audio messages.");
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorderRef.current && isRecording) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+    }
+  };
+
+  // --- Image Handling ---
   const compressImage = (file: File, quality: number): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -136,19 +227,10 @@ export default function Home() {
 
     if (selectedImage) {
       base64Image = await compressImage(selectedImage, compressionQuality);
-
-      // 1. Get original size straight from the File object
       originalSize = selectedImage.size;
-
-      // 2. Calculate compressed size from the base64 string
-      // (We strip the "data:image/jpeg;base64," prefix before calculating length)
       const base64Data = base64Image.split(',')[1];
       compressedSize = Math.round((base64Data.length * 3) / 4);
-
-      // 3. Calculate the percentage of space saved
-      const savedPercentage = ((originalSize - compressedSize) / originalSize) * 100;
-      // Cap at 0 in case compressing actually increased the size (rare, but happens on tiny files)
-      compressionRatio = Math.max(0, savedPercentage).toFixed(1);
+      compressionRatio = Math.max(0, ((originalSize - compressedSize) / originalSize) * 100).toFixed(1);
     }
 
     const uniqueMessageId = Date.now().toString() + Math.random().toString(36).substring(2, 9);
@@ -229,12 +311,10 @@ export default function Home() {
                           isMe ? 'bg-indigo-600 text-white rounded-br-sm' : 'bg-white text-gray-800 border border-gray-100 rounded-bl-sm'
                       }`}
                   >
-                    {/* Updated Image Rendering Block */}
+                    {/* Render Image */}
                     {msg.image && (
                         <div className="flex flex-col mb-2">
                           <img src={msg.image} alt="Uploaded attachment" className="w-full max-w-sm rounded-lg object-contain" />
-
-                          {/* Compression Stats Badge */}
                           {msg.originalSize && msg.compressedSize && (
                               <div className={`mt-2 text-[10px] px-2 py-1.5 rounded-md flex justify-between items-center gap-4 ${isMe ? 'bg-black/20 text-indigo-50' : 'bg-gray-100 text-gray-500'}`}>
                                 <div className="flex gap-2">
@@ -247,6 +327,16 @@ export default function Home() {
                           )}
                         </div>
                     )}
+
+                    {/* Render Audio */}
+                    {msg.audioUrl && (
+                        <audio controls className="max-w-[250px] sm:max-w-xs outline-none">
+                          <source src={msg.audioUrl} />
+                          Your browser does not support the audio element.
+                        </audio>
+                    )}
+
+                    {/* Render Text */}
                     {msg.text && <p className="leading-relaxed break-words mt-1">{msg.text}</p>}
                   </div>
                   <span className="text-[10px] text-gray-400 mt-1 mx-1">{msg.timestamp}</span>
@@ -293,12 +383,34 @@ export default function Home() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 className="flex-1 bg-gray-100 border-none p-3 px-5 rounded-full focus:outline-none focus:ring-2 focus:ring-indigo-500 text-gray-800 transition-all"
-                placeholder={selectedImage ? "Add a caption..." : "Type a message..."}
+                placeholder={isRecording ? "Recording audio..." : (selectedImage ? "Add a caption..." : "Type a message...")}
                 autoComplete="off"
+                disabled={isRecording}
             />
+
+            {/* Audio Recording Controls */}
+            {isRecording ? (
+                <button
+                    type="button"
+                    onClick={stopRecording}
+                    className="bg-red-500 hover:bg-red-600 transition-colors text-white px-6 py-3 rounded-full font-semibold shadow-sm animate-pulse"
+                >
+                  Stop ⏹️
+                </button>
+            ) : (
+                <button
+                    type="button"
+                    onClick={startRecording}
+                    className="bg-gray-200 hover:bg-gray-300 transition-colors text-gray-700 px-4 py-3 rounded-full font-semibold shadow-sm"
+                    title="Hold to Record Voice"
+                >
+                  🎤
+                </button>
+            )}
+
             <button
                 type="submit"
-                disabled={!input.trim() && !selectedImage}
+                disabled={(!input.trim() && !selectedImage) || isRecording}
                 className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors text-white px-6 py-3 rounded-full font-semibold shadow-sm"
             >
               Send
